@@ -1,0 +1,1179 @@
+
+"""
+Voice recognition and AI assistant using modern Python packages.
+Compatible with Python 3.12+
+"""
+import sys
+import os
+import queue
+import threading
+import time
+import tkinter as tk
+from tkinter import ttk, scrolledtext
+
+# Python 3.12+ compatibility
+if sys.version_info >= (3, 12):
+    import types
+    aifc = types.ModuleModule('aifc')
+    sys.modules['aifc'] = aifc
+
+import speech_recognition as sr
+import subprocess
+import os
+import time
+import platform
+import tkinter as tk
+from tkinter import ttk, scrolledtext
+import threading
+import queue
+import math
+import whisper
+import shutil
+import glob
+from pathlib import Path
+
+# Hugging Face for offline AI - using better models
+try:
+    from transformers import pipeline, AutoTokenizer, AutoModelForCausalLM, AutoModelForSequenceClassification
+    import torch
+    
+    # Set device with fallback to CPU
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    print(f"Using device: {device}")
+    
+    # Set default torch dtype to float32 for stability
+    torch.set_default_dtype(torch.float32)
+    
+    HF_AVAILABLE = True
+except Exception as e:
+    print(f"Warning: Hugging Face setup error: {e}")
+    print("Falling back to CPU-only mode")
+    HF_AVAILABLE = False
+
+# Try to use a better NLP library for smarter text processing
+try:
+    import re
+    from difflib import SequenceMatcher
+    FUZZY_MATCH_AVAILABLE = True
+except ImportError:
+    FUZZY_MATCH_AVAILABLE = False
+
+
+SAMPLE_RATE = 16000  
+AUDIO_LEVEL_UPDATE_INTERVAL = 0.1  
+GUI_UPDATE_INTERVAL = 100  
+
+ENERGY_THRESHOLD = 300  
+PAUSE_THRESHOLD = 0.5 
+PHRASE_THRESHOLD = 0.2  
+NON_SPEAKING_DURATION = 0.3 
+
+
+WAKE_WORD_DELAY = 0.2 
+COMMAND_TIMEOUT = 4  
+COMMAND_PHRASE_LIMIT = 6  
+
+
+try:
+    import numpy as np
+    NUMPY_AVAILABLE = True
+except ImportError:
+    NUMPY_AVAILABLE = False
+
+
+try:
+    whisper_model = whisper.load_model("base")
+    WHISPER_AVAILABLE = True
+except Exception as e:
+    print(f"Warning: Could not load Whisper model: {e}")
+    whisper_model = None
+    WHISPER_AVAILABLE = False
+
+# Initialize Hugging Face AI model for offline conversation (will be loaded after log_message is defined)
+ai_model = None
+ai_tokenizer = None
+ai_pipeline = None  # For better model usage
+
+
+recognizer = sr.Recognizer()
+recognizer.energy_threshold = ENERGY_THRESHOLD
+recognizer.dynamic_energy_threshold = True  
+recognizer.pause_threshold = PAUSE_THRESHOLD
+recognizer.phrase_threshold = PHRASE_THRESHOLD
+recognizer.non_speaking_duration = NON_SPEAKING_DURATION
+
+
+try:
+    mic = sr.Microphone(sample_rate=SAMPLE_RATE)
+except Exception as e:
+    print(f"Error initializing microphone: {e}")
+    print("Please make sure your microphone is connected and working.")
+    exit(1)
+
+
+log_queue = queue.Queue()
+status_queue = queue.Queue()
+audio_level_queue = queue.Queue()
+
+last_audio_level = 0
+audio_level_cache_time = 0
+
+WAKE_WORD = "hello"
+
+# Conversation history for AI context
+conversation_history = []
+
+def fuzzy_match(text, pattern, threshold=0.6):
+    """Fuzzy string matching for better command recognition"""
+    if not FUZZY_MATCH_AVAILABLE:
+        return pattern in text.lower()
+    
+    text_lower = text.lower()
+    pattern_lower = pattern.lower()
+    
+    # Exact match
+    if pattern_lower in text_lower:
+        return True
+    
+    # Fuzzy match using SequenceMatcher
+    similarity = SequenceMatcher(None, text_lower, pattern_lower).ratio()
+    return similarity >= threshold
+
+def extract_name_smarter(text, command_keywords):
+    """Smarter name extraction using multiple methods"""
+    text = text.lower().strip()
+    
+    # Method 1: Try to find name after command keywords
+    for keyword in command_keywords:
+        if keyword in text:
+            # Split after keyword
+            parts = text.split(keyword, 1)
+            if len(parts) > 1:
+                name = parts[1].strip()
+                
+                # Remove common filler words more aggressively
+                filler_patterns = [
+                    r'\bcalled\b', r'\bnamed\b', r'\bwith name\b', r'\bthe\b', 
+                    r'\ba\b', r'\ban\b', r'\bplease\b', r'\bnow\b', r'\bto\b'
+                ]
+                for pattern in filler_patterns:
+                    name = re.sub(pattern, '', name, flags=re.IGNORECASE)
+                
+                # Clean up
+                name = re.sub(r'\s+', ' ', name).strip()
+                name = name.rstrip(".,!?")
+                
+                if name and len(name) > 0:
+                    return name
+    
+    # Method 2: Try to extract using regex patterns
+    patterns = [
+        r'(?:called|named|with name)\s+([^\s]+(?:\s+[^\s]+)*)',
+        r'(?:the|a|an)\s+([^\s]+(?:\s+[^\s]+)*)',
+    ]
+    
+    for pattern in patterns:
+        match = re.search(pattern, text, re.IGNORECASE)
+        if match:
+            name = match.group(1).strip()
+            if name:
+                return name
+    
+    # Method 3: Just take everything after the command
+    for keyword in command_keywords:
+        if keyword in text:
+            parts = text.split(keyword, 1)
+            if len(parts) > 1:
+                name = parts[1].strip()
+                # Remove trailing words that are likely not part of the name
+                name = re.sub(r'\s+(please|now|to|the|a|an)\s*$', '', name, flags=re.IGNORECASE)
+                if name:
+                    return name
+    
+    return None
+
+def get_ai_response(user_input, context=""):
+    """Generate AI response using Hugging Face model (offline) - improved for Gemma"""
+    if not HF_AVAILABLE or ai_model is None or ai_tokenizer is None:
+        return None
+    
+    try:
+        # Check if this is an instruct model with chat template (Gemma, Llama-3, Mistral, etc.)
+        if hasattr(ai_tokenizer, 'apply_chat_template') and ai_tokenizer.chat_template is not None:
+            # Use chat template format for instruct models
+            messages = [
+                {"role": "system", "content": f"You are a helpful voice assistant. {context}"},
+                {"role": "user", "content": user_input}
+            ]
+            prompt = ai_tokenizer.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
+        else:
+            # Fallback format for other models
+            prompt = f"You are a helpful voice assistant. {context}\n\nUser command: {user_input}\n\nAssistant response (be concise, one sentence):"
+        
+        # Tokenize with better settings
+        inputs = ai_tokenizer.encode(prompt, return_tensors="pt", max_length=512, truncation=True)
+        
+        # Generate with better parameters optimized for Gemma
+        with torch.no_grad():
+            outputs = ai_model.generate(
+                inputs,
+                max_length=inputs.shape[1] + 100,  # Allow tokens for Gemma
+                num_return_sequences=1,
+                temperature=0.7,  # Good balance for Gemma
+                do_sample=True,
+                pad_token_id=ai_tokenizer.eos_token_id,
+                eos_token_id=ai_tokenizer.eos_token_id,
+                repetition_penalty=1.1,  # Lower for Gemma
+                top_p=0.95,  # Nucleus sampling for better quality
+                top_k=40  # Top-k sampling for Gemma
+            )
+        
+        # Decode response
+        response = ai_tokenizer.decode(outputs[0], skip_special_tokens=True)
+        
+        # For instruct models, extract only the assistant's response
+        if hasattr(ai_tokenizer, 'apply_chat_template'):
+            # Remove the prompt part, keep only the generated response
+            if prompt in response:
+                response = response.replace(prompt, "").strip()
+            # Remove any special tokens that might remain (Gemma, Llama, etc.)
+            response = response.replace("<|eot_id|>", "").strip()
+            response = response.replace("<|end_of_text|>", "").strip()
+            response = response.replace("<end_of_turn>", "").strip()
+            response = response.replace("<bos>", "").strip()
+            response = response.replace("<eos>", "").strip()
+        
+        # Extract only the assistant's part (fallback for other models)
+        if "Assistant response" in response:
+            response = response.split("Assistant response")[-1].strip()
+        elif "Assistant:" in response:
+            response = response.split("Assistant:")[-1].strip()
+        
+        # Clean up response
+        response = response.split('\n')[0].strip()  # Take first line only
+        # Remove any remaining prompt artifacts
+        response = response.split("User command:")[0].strip()
+        return response[:200]  # Allow more characters for Gemma
+    except Exception as e:
+        log_message(f"AI response error: {e}", "debug")
+        return None
+
+def transcribe_audio(audio):
+    """Transcribe audio using Whisper model"""
+    if not WHISPER_AVAILABLE:
+        raise Exception("Whisper model not available")
+    
+    wav_data = audio.get_wav_data()
+    
+    with open("temp.wav", "wb") as f:
+        f.write(wav_data)
+    
+    result = whisper_model.transcribe("temp.wav")
+    
+    # Clean up temp file
+    try:
+        os.remove("temp.wav")
+    except:
+        pass
+    
+    return result["text"]
+
+def log_message(msg, log_type="info"):
+    """Send message to GUI log"""
+    log_queue.put((msg, log_type))
+    print(msg)  # Also print to console
+
+# Initialize AI model after log_message is defined
+def initialize_ai_model():
+    """Initialize Hugging Face AI model for offline conversation - using better model"""
+    global ai_model, ai_tokenizer, ai_pipeline
+    if HF_AVAILABLE:
+        try:
+            log_message("Loading smarter AI model for command understanding...", "info")
+            # Using Gemma-2B-IT which is a lightweight but powerful instruct model
+            try:
+                model_name = "google/gemma-2b-it"
+                ai_tokenizer = AutoTokenizer.from_pretrained(model_name)
+                ai_model = AutoModelForCausalLM.from_pretrained(model_name)
+                if ai_tokenizer.pad_token is None:
+                    ai_tokenizer.pad_token = ai_tokenizer.eos_token
+                log_message("✓ Smart AI model (Gemma-2B-IT) loaded successfully", "success")
+            except Exception as e:
+                # Fallback to DistilGPT-2 if Gemma fails
+                log_message(f"Gemma model failed: {e}, trying DistilGPT-2 as fallback...", "warning")
+                try:
+                    model_name = "distilgpt2"
+                    ai_tokenizer = AutoTokenizer.from_pretrained(model_name)
+                    ai_model = AutoModelForCausalLM.from_pretrained(model_name)
+                    ai_tokenizer.pad_token = ai_tokenizer.eos_token
+                    log_message("✓ AI model (DistilGPT-2) loaded successfully", "success")
+                except:
+                    # Final fallback to GPT-2
+                    log_message("Trying GPT-2 as final fallback...", "info")
+                    model_name = "gpt2"
+                    ai_tokenizer = AutoTokenizer.from_pretrained(model_name)
+                    ai_model = AutoModelForCausalLM.from_pretrained(model_name)
+                    ai_tokenizer.pad_token = ai_tokenizer.eos_token
+                    log_message("✓ AI model (GPT-2) loaded successfully", "success")
+        except Exception as e:
+            print(f"Warning: Could not load AI model: {e}")
+            log_message(f"Warning: Could not load AI model: {e}", "warning")
+            ai_model = None
+            ai_tokenizer = None
+            ai_pipeline = None
+
+def update_status(status_text, color="black"):
+    """Update GUI status indicator"""
+    status_queue.put((status_text, color))
+
+def update_audio_level(level):
+    """Update audio level meter (0-100)"""
+    audio_level_queue.put(level)
+
+def run_shell(cmd, shell=False):
+    """Run shell command with Windows compatibility"""
+    log_message(f"Running: {cmd}", "command")
+    try:
+        # Use shell=True on Windows for better compatibility
+        if platform.system() == "Windows":
+            subprocess.run(cmd, shell=True, check=True)
+        else:
+            subprocess.run(cmd, shell=shell, check=True)
+        log_message("✓ Command completed successfully", "success")
+        return True, ""
+    except subprocess.CalledProcessError as e:
+        log_message(f"✗ Command failed: {e}", "error")
+        return False, str(e)
+
+def extract_name_from_command(text, command_patterns):
+    """Extract name/parameter from command text using smarter methods"""
+    # Use the smarter extraction function
+    return extract_name_smarter(text, command_patterns)
+
+def match_command_intent(text):
+    """Match command intent using flexible keyword matching with fuzzy matching"""
+    text = text.lower().strip()
+    
+    # Command intent patterns with variations - more comprehensive
+    intents = {
+        "create_folder": [
+            "create folder", "make folder", "new folder", "create directory",
+            "make directory", "create a folder", "make a folder", "new directory",
+            "add folder", "build folder", "generate folder"
+        ],
+        "create_file": [
+            "create file", "make file", "new file", "create a file", "make a file",
+            "add file", "build file", "generate file", "new document"
+        ],
+        "delete_folder": [
+            "delete folder", "remove folder", "delete directory", "remove directory", 
+            "delete a folder", "remove a folder", "delete the folder", "remove the folder",
+            "erase folder", "drop folder"
+        ],
+        "delete_file": [
+            "delete file", "remove file", "delete a file", "remove a file", "delete the file",
+            "remove the file", "erase file", "drop file", "delete document"
+        ],
+        "list_files": [
+            "list files", "show files", "list folders", "list directory", "show directory",
+            "what files", "what folders", "list all", "show all files", "display files",
+            "show me files", "what's in", "list contents", "show contents"
+        ],
+        "current_directory": [
+            "current directory", "where am i", "current folder", "where are we",
+            "what directory", "what folder", "pwd", "present directory", "where is this",
+            "show current directory", "show current folder"
+        ],
+        "change_directory": [
+            "change directory", "go to", "cd", "navigate to", "switch to",
+            "change to", "go into", "enter", "move to", "open directory", "open folder"
+        ],
+        "open_vscode": [
+            "open in vscode", "open in code", "open file", "open in visual studio",
+            "edit in vscode", "edit in code", "open with code", "edit with code",
+            "vscode", "code editor"
+        ],
+        "open_calculator": [
+            "open calculator", "open calc", "calculator", "calc", "launch calculator",
+            "start calculator", "run calculator"
+        ],
+        "open_notepad": [
+            "open notepad", "open text editor", "notepad", "text editor", "open editor",
+            "launch notepad", "start notepad", "run notepad"
+        ],
+        "open_browser": [
+            "open browser", "open chrome", "open firefox", "open edge", "browser",
+            "launch browser", "open web browser", "start browser", "run browser"
+        ],
+        "read_file": [
+            "read file", "show file", "display file", "read", "show content",
+            "display content", "read the file", "show the file", "open file content",
+            "view file", "display file content"
+        ],
+        "write_file": [
+            "write to file", "write file", "write", "save to file", "save file",
+            "write to", "save to", "create file with", "write content"
+        ],
+        "insert_text": [
+            "insert", "insert text", "add text", "append text", "add content"
+        ]
+    }
+    
+    # Score each intent with fuzzy matching
+    best_intent = None
+    best_score = 0
+    
+    for intent, patterns in intents.items():
+        score = 0
+        for pattern in patterns:
+            # Use fuzzy matching for better recognition
+            if fuzzy_match(text, pattern, threshold=0.7):
+                # Longer patterns get higher scores, exact matches get bonus
+                pattern_score = len(pattern)
+                if pattern in text:  # Exact match bonus
+                    pattern_score *= 1.5
+                score = max(score, pattern_score)
+        
+        if score > best_score:
+            best_score = score
+            best_intent = intent
+    
+    return best_intent if best_score > 0 else None
+
+def handle_command(text):
+    text = text.lower().strip()
+    log_message(f"Heard: {text}", "transcript")
+    update_status("Processing command...", "#FFA500")
+
+    # Use intent matching for better recognition
+    intent = match_command_intent(text)
+    
+    # Debug: Log detected intent
+    if intent:
+        log_message(f"Detected intent: {intent}", "debug")
+    
+    # Create folder
+    if intent == "create_folder" or "create folder" in text or "make folder" in text:
+        # Extract name using improved parser
+        patterns = ["create folder", "make folder", "new folder", "create directory", "make directory"]
+        name = extract_name_from_command(text, patterns)
+        
+        if not name:
+            log_message("No folder name detected. Please specify a folder name.", "warning")
+            update_status("Listening...", "#4CAF50")
+            return
+        
+        # Replace spaces with underscores for folder names
+        name = name.replace(" ", "_")
+        
+        try:
+            os.makedirs(name, exist_ok=True)
+            log_message(f"✓ Created folder: {name}", "success")
+        except Exception as e:
+            log_message(f"✗ Error creating folder: {e}", "error")
+        update_status("Listening...", "#4CAF50")
+        return
+
+    # Create file
+    if intent == "create_file" or "create file" in text or "new file" in text:
+        patterns = ["create file", "make file", "new file"]
+        name = extract_name_from_command(text, patterns)
+        
+        if not name:
+            log_message("No file name specified. Please specify a file name.", "warning")
+            update_status("Listening...", "#4CAF50")
+            return
+        
+        # Keep file extension if present, otherwise add .txt
+        if "." not in name:
+            name = name.replace(" ", "_") + ".txt"
+        else:
+            name = name.replace(" ", "_")
+        
+        try:
+            with open(name, "a") as f:
+                pass
+            log_message(f"✓ Created file: {name}", "success")
+        except Exception as e:
+            log_message(f"✗ Error creating file: {e}", "error")
+        update_status("Listening...", "#4CAF50")
+        return
+
+    # open in vscode
+    if intent == "open_vscode" or ("open" in text and "in vscode" in text) or ("open file" in text) or (text.startswith("open ") and "vscode" in text):
+        # Parse the path
+        if "in vscode" in text or "in code" in text:
+            tokens = text.replace("in vscode", "").replace("in code", "").replace("open", "").strip()
+        elif "open file" in text:
+            tokens = text.replace("open file", "").strip()
+        else:
+            tokens = text.replace("open", "").replace("vscode", "").replace("code", "").strip()
+        
+        # Extract name using improved parser
+        if not tokens:
+            patterns = ["open in vscode", "open in code", "open file"]
+            tokens = extract_name_from_command(text, patterns)
+        
+        if not tokens:
+            log_message("No file/folder specified. Please specify what to open.", "warning")
+            update_status("Listening...", "#4CAF50")
+            return
+        
+        # Try with underscores first, then with spaces
+        tokens_underscore = tokens.replace(" ", "_")
+        if os.path.exists(tokens_underscore):
+            tokens = tokens_underscore
+        elif not os.path.exists(tokens):
+            tokens = tokens_underscore
+        
+        if not os.path.exists(tokens):
+            log_message(f"File/folder doesn't exist: {tokens}. Available: {', '.join([f for f in os.listdir('.') if not f.startswith('.')][:5])}", "warning")
+            update_status("Listening...", "#4CAF50")
+            return
+        
+        ok, err = run_shell(f'code "{tokens}"', shell=True)
+        if ok:
+            log_message(f"✓ Opened in VS Code: {tokens}", "success")
+        else:
+            log_message(f"✗ Error opening in VS Code: {err}", "error")
+        update_status("Listening...", "#4CAF50")
+        return
+
+    # insert line (this requires an extension or clipboard + paste)
+    if intent == "insert_text" or text.startswith("insert ") or "insert text" in text:
+        if text.startswith("insert "):
+            snippet = text.replace("insert ", "").strip()
+        else:
+            snippet = text.replace("insert text", "").strip()
+        
+        try:
+            with open("voice_inserts_demo.txt", "a", encoding="utf-8") as f:
+                f.write(snippet + "\n")
+            log_message(f"✓ Inserted snippet to voice_inserts_demo.txt: {snippet}", "success")
+        except Exception as e:
+            log_message(f"✗ Error inserting text: {e}", "error")
+        update_status("Listening...", "#4CAF50")
+        return
+
+    # Delete folder
+    if intent == "delete_folder" or "delete folder" in text or "remove folder" in text or "delete directory" in text:
+        patterns = ["delete folder", "remove folder", "delete directory", "remove directory"]
+        name = extract_name_from_command(text, patterns)
+        
+        if not name:
+            log_message("No folder name specified. Please specify which folder to delete.", "warning")
+            update_status("Listening...", "#4CAF50")
+            return
+        
+        # Try with underscores first, then with spaces
+        name_underscore = name.replace(" ", "_")
+        if os.path.exists(name_underscore) and os.path.isdir(name_underscore):
+            name = name_underscore
+        elif os.path.exists(name) and os.path.isdir(name):
+            pass  # Use original name
+        else:
+            log_message(f"Folder doesn't exist: {name}. Available folders: {', '.join([f for f in os.listdir('.') if os.path.isdir(f)][:5])}", "warning")
+            update_status("Listening...", "#4CAF50")
+            return
+        
+        try:
+            shutil.rmtree(name)
+            log_message(f"✓ Deleted folder: {name}", "success")
+        except Exception as e:
+            log_message(f"✗ Error deleting folder: {e}", "error")
+        update_status("Listening...", "#4CAF50")
+        return
+
+    # Delete file
+    if intent == "delete_file" or "delete file" in text or "remove file" in text:
+        patterns = ["delete file", "remove file"]
+        name = extract_name_from_command(text, patterns)
+        
+        if not name:
+            log_message("No file name specified. Please specify which file to delete.", "warning")
+            update_status("Listening...", "#4CAF50")
+            return
+        
+        # Try with underscores first, then with spaces, then with .txt extension
+        name_underscore = name.replace(" ", "_")
+        if os.path.exists(name_underscore) and os.path.isfile(name_underscore):
+            name = name_underscore
+        elif os.path.exists(name) and os.path.isfile(name):
+            pass
+        elif os.path.exists(name_underscore + ".txt") and os.path.isfile(name_underscore + ".txt"):
+            name = name_underscore + ".txt"
+        else:
+            log_message(f"File doesn't exist: {name}. Available files: {', '.join([f for f in os.listdir('.') if os.path.isfile(f)][:5])}", "warning")
+            update_status("Listening...", "#4CAF50")
+            return
+        
+        try:
+            os.remove(name)
+            log_message(f"✓ Deleted file: {name}", "success")
+        except Exception as e:
+            log_message(f"✗ Error deleting file: {e}", "error")
+        update_status("Listening...", "#4CAF50")
+        return
+
+    # List files/folders
+    if intent == "list_files" or "list files" in text or "show files" in text or "list folders" in text or "list directory" in text:
+        try:
+            files = os.listdir(".")
+            files = [f for f in files if not f.startswith(".")]  # Filter hidden files
+            if files:
+                file_list = ", ".join(files[:20])  # Limit to 20 items
+                log_message(f"✓ Files and folders: {file_list}", "success")
+                if len(files) > 20:
+                    log_message(f"... and {len(files) - 20} more items", "info")
+            else:
+                log_message("Directory is empty", "info")
+        except Exception as e:
+            log_message(f"✗ Error listing files: {e}", "error")
+        update_status("Listening...", "#4CAF50")
+        return
+
+    # Get current directory
+    if intent == "current_directory" or "current directory" in text or "where am i" in text or "current folder" in text:
+        try:
+            current_dir = os.getcwd()
+            log_message(f"✓ Current directory: {current_dir}", "success")
+        except Exception as e:
+            log_message(f"✗ Error: {e}", "error")
+        update_status("Listening...", "#4CAF50")
+        return
+
+    # Change directory
+    if intent == "change_directory" or "change directory" in text or "go to" in text or "cd" in text:
+        patterns = ["change directory", "go to", "cd", "navigate to", "switch to", "change to", "go into"]
+        name = extract_name_from_command(text, patterns)
+        
+        if not name:
+            log_message("No directory specified. Please specify which directory to navigate to.", "warning")
+            update_status("Listening...", "#4CAF50")
+            return
+        
+        # Try with underscores first, then with spaces
+        name_underscore = name.replace(" ", "_")
+        if os.path.exists(name_underscore) and os.path.isdir(name_underscore):
+            name = name_underscore
+        elif os.path.exists(name) and os.path.isdir(name):
+            pass
+        else:
+            log_message(f"Directory doesn't exist: {name}. Available directories: {', '.join([f for f in os.listdir('.') if os.path.isdir(f)][:5])}", "warning")
+            update_status("Listening...", "#4CAF50")
+            return
+        
+        try:
+            os.chdir(name)
+            log_message(f"✓ Changed to directory: {os.getcwd()}", "success")
+        except Exception as e:
+            log_message(f"✗ Error changing directory: {e}", "error")
+        update_status("Listening...", "#4CAF50")
+        return
+
+    # Open applications
+    if intent == "open_calculator" or ("open" in text and ("calculator" in text or "calc" in text)):
+        try:
+            if platform.system() == "Windows":
+                subprocess.Popen("calc.exe")
+            elif platform.system() == "Darwin":  # macOS
+                subprocess.Popen(["open", "-a", "Calculator"])
+            else:  # Linux
+                subprocess.Popen(["gnome-calculator"])
+            log_message("✓ Opened calculator", "success")
+        except Exception as e:
+            log_message(f"✗ Error opening calculator: {e}", "error")
+        update_status("Listening...", "#4CAF50")
+        return
+
+    if intent == "open_notepad" or ("open" in text and ("notepad" in text or "text editor" in text)):
+        try:
+            if platform.system() == "Windows":
+                subprocess.Popen("notepad.exe")
+            elif platform.system() == "Darwin":  # macOS
+                subprocess.Popen(["open", "-a", "TextEdit"])
+            else:  # Linux
+                subprocess.Popen(["gedit"])
+            log_message("✓ Opened text editor", "success")
+        except Exception as e:
+            log_message(f"✗ Error opening text editor: {e}", "error")
+        update_status("Listening...", "#4CAF50")
+        return
+
+    if intent == "open_browser" or ("open" in text and ("browser" in text or "chrome" in text or "firefox" in text or "edge" in text)):
+        try:
+            if platform.system() == "Windows":
+                if "chrome" in text:
+                    subprocess.Popen("chrome.exe")
+                elif "firefox" in text:
+                    subprocess.Popen("firefox.exe")
+                else:
+                    subprocess.Popen("msedge.exe")
+            elif platform.system() == "Darwin":  # macOS
+                subprocess.Popen(["open", "-a", "Google Chrome"])
+            else:  # Linux
+                subprocess.Popen(["firefox"])
+            log_message("✓ Opened browser", "success")
+        except Exception as e:
+            log_message(f"✗ Error opening browser: {e}", "error")
+        update_status("Listening...", "#4CAF50")
+        return
+
+    # Read file
+    if intent == "read_file" or "read file" in text or "show file" in text or "display file" in text:
+        patterns = ["read file", "show file", "display file", "read", "show content"]
+        name = extract_name_from_command(text, patterns)
+        
+        if not name:
+            log_message("No file name specified. Please specify which file to read.", "warning")
+            update_status("Listening...", "#4CAF50")
+            return
+        
+        # Try with underscores first, then with spaces, then with .txt extension
+        name_underscore = name.replace(" ", "_")
+        if os.path.exists(name_underscore) and os.path.isfile(name_underscore):
+            name = name_underscore
+        elif os.path.exists(name) and os.path.isfile(name):
+            pass
+        elif os.path.exists(name_underscore + ".txt") and os.path.isfile(name_underscore + ".txt"):
+            name = name_underscore + ".txt"
+        else:
+            log_message(f"File doesn't exist: {name}. Available files: {', '.join([f for f in os.listdir('.') if os.path.isfile(f)][:5])}", "warning")
+            update_status("Listening...", "#4CAF50")
+            return
+        
+        try:
+            with open(name, "r", encoding="utf-8") as f:
+                content = f.read()
+                # Show first 500 characters
+                preview = content[:500] + "..." if len(content) > 500 else content
+                log_message(f"✓ File content ({name}):\n{preview}", "success")
+        except Exception as e:
+            log_message(f"✗ Error reading file: {e}", "error")
+        update_status("Listening...", "#4CAF50")
+        return
+
+    # Write to file
+    if intent == "write_file" or "write to file" in text or "write file" in text:
+        # Try to extract filename and content
+        patterns = ["write to file", "write file", "save to file", "save file"]
+        remaining = extract_name_from_command(text, patterns)
+        
+        if not remaining:
+            # Fallback: try to parse manually
+            parts = text.split("write")
+            if len(parts) >= 2:
+                remaining = parts[-1].strip()
+                if "to file" in remaining:
+                    remaining = remaining.replace("to file", "").strip()
+        
+        if not remaining:
+            log_message("Please specify file name and content. Format: write to file filename: content", "warning")
+            update_status("Listening...", "#4CAF50")
+            return
+        
+        # Try to parse filename and content
+        if ":" in remaining:
+            name, content = remaining.split(":", 1)
+            name = name.strip().replace(" ", "_")
+            content = content.strip()
+        elif " with " in remaining or " containing " in remaining:
+            # Alternative format: "write to file name with content"
+            if " with " in remaining:
+                name, content = remaining.split(" with ", 1)
+            else:
+                name, content = remaining.split(" containing ", 1)
+            name = name.strip().replace(" ", "_")
+            content = content.strip()
+        else:
+            # Just filename, ask for content
+            name = remaining.replace(" ", "_")
+            content = ""
+            log_message("Please specify content to write. Format: write to file filename: content", "warning")
+            update_status("Listening...", "#4CAF50")
+            return
+        
+        try:
+            with open(name, "w", encoding="utf-8") as f:
+                f.write(content)
+            log_message(f"✓ Wrote to file: {name} ({len(content)} characters)", "success")
+        except Exception as e:
+            log_message(f"✗ Error writing to file: {e}", "error")
+        update_status("Listening...", "#4CAF50")
+        return
+
+    # Use AI to interpret unrecognized commands - but first try to be smarter
+    # Check if it's a close match to any command (intent already matched at start)
+    if intent:
+        log_message(f"Detected intent: {intent}, but couldn't extract parameters. Please try again with clearer parameters.", "warning")
+        log_message("Examples: 'create folder my_folder', 'delete file test.txt', 'open calculator'", "info")
+    else:
+        # Try AI interpretation
+        ai_response = get_ai_response(text, context="You are a helpful voice assistant. The user said: " + text + ". Suggest what command they might want. Available commands: create folder, delete file, list files, open calculator, read file, etc. Be very concise, one sentence.")
+        if ai_response:
+            log_message(f"AI suggestion: {ai_response}", "info")
+        else:
+            log_message("Command not recognized. Available commands:", "warning")
+            log_message("• create folder [name] | delete folder [name]", "info")
+            log_message("• create file [name] | delete file [name]", "info")
+            log_message("• list files | current directory | change directory [name]", "info")
+            log_message("• open calculator | open notepad | open browser", "info")
+            log_message("• read file [name] | write to file [name]: [content]", "info")
+            log_message("• open [file] in vscode", "info")
+    
+    update_status("Listening...", "#4CAF50")
+
+def calculate_audio_level(audio_data):
+    """Calculate audio intensity level (0-100) from raw audio data - OPTIMIZED"""
+    global last_audio_level, audio_level_cache_time
+    
+    try:
+        # Get raw audio data
+        raw_data = audio_data.get_raw_data()
+        
+        # Use numpy for faster computation if available
+        if NUMPY_AVAILABLE:
+            # Convert bytes to numpy array (much faster than array.array)
+            audio_array = np.frombuffer(raw_data, dtype=np.int16)
+            
+            # Calculate RMS using vectorized operations
+            rms = np.sqrt(np.mean(audio_array.astype(np.float32) ** 2))
+        else:
+            # Fallback to pure Python (optimized)
+            import array
+            audio_ints = array.array('h', raw_data)
+            
+            # Faster RMS calculation with less overhead
+            if len(audio_ints) == 0:
+                return 0
+            
+            # Use sum of squares directly
+            sum_squares = sum(sample * sample for sample in audio_ints)
+            rms = math.sqrt(sum_squares / len(audio_ints))
+        
+        # Normalize to 0-100 scale with optimized scaling
+        # Use logarithmic scale for better visualization
+        if rms > 10:  # Ignore very quiet noise
+            level = min(100, (rms / 250) * 100)  # Adjusted for faster response
+        else:
+            level = 0
+        
+        # Cache result to avoid redundant calculations
+        last_audio_level = level
+        audio_level_cache_time = time.time()
+            
+        return level
+    except Exception as e:
+        return last_audio_level  # Return cached value on error
+
+def listen_loop():
+    with mic as source:
+        # Quick ambient noise adjustment (reduced from default)
+        log_message("Calibrating microphone...", "info")
+        recognizer.adjust_for_ambient_noise(source, duration=0.5)  # Reduced from 1s default
+        
+        # Log performance settings
+        log_message("Ready! Say the wake word: " + WAKE_WORD, "info")
+        if NUMPY_AVAILABLE:
+            log_message("⚡ NumPy acceleration enabled", "success")
+        log_message(f"Performance: Sample rate={SAMPLE_RATE}Hz, Pause={PAUSE_THRESHOLD}s", "debug")
+        
+        update_status("Listening...", "#4CAF50")
+        
+        # Performance tracking
+        last_level_update = 0
+        
+        while True:
+            try:
+                update_status("Listening...", "#4CAF50")
+                
+                # Use shorter timeout for more responsive listening
+                audio = recognizer.listen(source, timeout=None, phrase_time_limit=3)
+                
+                # Throttle audio level calculations for better performance
+                current_time = time.time()
+                if current_time - last_level_update >= AUDIO_LEVEL_UPDATE_INTERVAL:
+                    level = calculate_audio_level(audio)
+                    update_audio_level(level)
+                    last_level_update = current_time
+                
+                update_status("Processing audio...", "#2196F3")
+                
+                try:
+                    # Use faster recognition with show_all=False
+                    transcript = recognizer.recognize_google(audio, show_all=False)
+                except sr.UnknownValueError:
+                    update_audio_level(0)
+                    continue
+                except sr.RequestError as e:
+                    log_message(f"STT request failed: {e}", "error")
+                    update_audio_level(0)
+                    continue
+
+                # Fast wake word detection (local, case-insensitive)
+                transcript_lower = transcript.lower()
+                if WAKE_WORD in transcript_lower:
+                    # Wake word detected - capture command immediately
+                    log_message("✓ Wake word detected!", "success")
+                    update_status("Listening for command...", "#FF5722")
+                    
+                    # Shorter sleep for faster response
+                    time.sleep(WAKE_WORD_DELAY)
+                    
+                    try:
+                        # Reduced timeout and phrase limit for faster commands
+                        audio2 = recognizer.listen(source, timeout=COMMAND_TIMEOUT, phrase_time_limit=COMMAND_PHRASE_LIMIT)
+                        
+                        # Show audio level for command (throttled)
+                        if time.time() - last_level_update >= AUDIO_LEVEL_UPDATE_INTERVAL:
+                            level2 = calculate_audio_level(audio2)
+                            update_audio_level(level2)
+                            last_level_update = time.time()
+                        
+                        update_status("Recognizing command...", "#9C27B0")
+                        
+                        # Use Whisper for better accuracy if available, otherwise fallback to Google
+                        try:
+                            if WHISPER_AVAILABLE:
+                                command_text = transcribe_audio(audio2)
+                                log_message(f"Using Whisper transcription", "debug")
+                            else:
+                                command_text = recognizer.recognize_google(audio2, show_all=False)
+                        except Exception as e:
+                            log_message(f"Recognition error: {e}, trying Google...", "debug")
+                            try:
+                                command_text = recognizer.recognize_google(audio2, show_all=False)
+                            except:
+                                log_message("Could not recognize command", "error")
+                                update_status("Listening...", "#4CAF50")
+                                continue
+                        
+                        # Process command in background to keep listening responsive
+                        threading.Thread(target=handle_command, args=(command_text,), daemon=True).start()
+                        
+                    except sr.WaitTimeoutError:
+                        log_message("No command heard (timeout)", "warning")
+                        update_status("Listening...", "#4CAF50")
+                    except Exception as e:
+                        log_message(f"Couldn't parse command: {e}", "error")
+                        update_status("Listening...", "#4CAF50")
+                else:
+                    # Optionally show brief transcript for debugging (throttled logging)
+                    if len(transcript) > 3:  # Ignore very short noise
+                        log_message(f"(Heard: '{transcript}' - waiting for wake word)", "debug")
+                
+                # Quick reset of audio level
+                update_audio_level(0)
+                    
+            except Exception as e:
+                log_message(f"Error in listen loop: {e}", "error")
+                update_status("Error - retrying...", "#F44336")
+                time.sleep(0.5)  # Reduced retry delay
+class VoiceAgentGUI:
+    def __init__(self, root):
+        self.root = root
+        self.root.title("Voice Command Agent")
+        self.root.geometry("700x600")
+        self.root.configure(bg="#f0f0f0")
+        
+        # Create main container
+        main_frame = ttk.Frame(root, padding="10")
+        main_frame.grid(row=0, column=0, sticky=(tk.W, tk.E, tk.N, tk.S))
+        root.columnconfigure(0, weight=1)
+        root.rowconfigure(0, weight=1)
+        
+        # Title
+        title_label = tk.Label(
+            main_frame, 
+            text="🎤 Voice Command Agent", 
+            font=("Arial", 18, "bold"),
+            bg="#f0f0f0"
+        )
+        title_label.grid(row=0, column=0, columnspan=2, pady=(0, 10))
+        
+        # Status Frame
+        status_frame = tk.LabelFrame(main_frame, text="Status", padx=10, pady=10)
+        status_frame.grid(row=1, column=0, columnspan=2, sticky=(tk.W, tk.E), pady=5)
+        
+        self.status_label = tk.Label(
+            status_frame,
+            text="Initializing...",
+            font=("Arial", 12),
+            fg="black"
+        )
+        self.status_label.pack()
+        
+        # Audio Level Frame
+        level_frame = tk.LabelFrame(main_frame, text="Microphone Intensity", padx=10, pady=10)
+        level_frame.grid(row=2, column=0, columnspan=2, sticky=(tk.W, tk.E), pady=5)
+        
+        # Audio level canvas (visual meter)
+        self.level_canvas = tk.Canvas(level_frame, height=40, bg="white", highlightthickness=1)
+        self.level_canvas.pack(fill=tk.X, pady=5)
+        
+        # Audio level text
+        self.level_text = tk.Label(
+            level_frame,
+            text="Level: 0%",
+            font=("Arial", 10)
+        )
+        self.level_text.pack()
+        
+        # Command Log Frame
+        log_frame = tk.LabelFrame(main_frame, text="Activity Log", padx=10, pady=10)
+        log_frame.grid(row=3, column=0, columnspan=2, sticky=(tk.W, tk.E, tk.N, tk.S), pady=5)
+        main_frame.rowconfigure(3, weight=1)
+        
+        # Scrolled text widget for logs
+        self.log_text = scrolledtext.ScrolledText(
+            log_frame,
+            height=20,
+            width=70,
+            font=("Consolas", 9),
+            wrap=tk.WORD,
+            state=tk.DISABLED
+        )
+        self.log_text.pack(fill=tk.BOTH, expand=True)
+        
+        # Configure text tags for colored output
+        self.log_text.tag_config("info", foreground="black")
+        self.log_text.tag_config("success", foreground="green", font=("Consolas", 9, "bold"))
+        self.log_text.tag_config("error", foreground="red", font=("Consolas", 9, "bold"))
+        self.log_text.tag_config("warning", foreground="orange")
+        self.log_text.tag_config("command", foreground="blue", font=("Consolas", 9, "italic"))
+        self.log_text.tag_config("transcript", foreground="purple", font=("Consolas", 9, "bold"))
+        self.log_text.tag_config("debug", foreground="gray", font=("Consolas", 8))
+        
+        # Wake word info
+        info_label = tk.Label(
+            main_frame,
+            text=f'Wake word: "{WAKE_WORD}" | Say wake word then give command',
+            font=("Arial", 9),
+            fg="gray",
+            bg="#f0f0f0"
+        )
+        info_label.grid(row=4, column=0, columnspan=2, pady=(5, 0))
+        
+        # Start periodic GUI updates
+        self.update_gui()
+        
+    def update_gui(self):
+        """Periodic update to check queues and update GUI - OPTIMIZED"""
+        # Batch process all pending messages for efficiency
+        messages_processed = 0
+        max_messages_per_cycle = 20  # Prevent GUI lag from too many messages
+        
+        # Process log messages (batched)
+        while not log_queue.empty() and messages_processed < max_messages_per_cycle:
+            try:
+                msg, log_type = log_queue.get_nowait()
+                self.add_log_message(msg, log_type)
+                messages_processed += 1
+            except queue.Empty:
+                break
+        
+        # Process status updates (only latest matters)
+        latest_status = None
+        while not status_queue.empty():
+            try:
+                latest_status = status_queue.get_nowait()
+            except queue.Empty:
+                break
+        
+        if latest_status:
+            status_text, color = latest_status
+            self.update_status_display(status_text, color)
+        
+        # Process audio level updates (only latest matters)
+        latest_level = None
+        while not audio_level_queue.empty():
+            try:
+                latest_level = audio_level_queue.get_nowait()
+            except queue.Empty:
+                break
+        
+        if latest_level is not None:
+            self.update_audio_level_display(latest_level)
+        
+        # Schedule next update - 100ms for smooth but efficient updates
+        self.root.after(GUI_UPDATE_INTERVAL, self.update_gui)
+    
+    def add_log_message(self, message, log_type="info"):
+        """Add a message to the log with timestamp and color"""
+        timestamp = time.strftime("%H:%M:%S")
+        self.log_text.configure(state=tk.NORMAL)
+        self.log_text.insert(tk.END, f"[{timestamp}] ", "info")
+        self.log_text.insert(tk.END, f"{message}\n", log_type)
+        self.log_text.see(tk.END)
+        self.log_text.configure(state=tk.DISABLED)
+    
+    def update_status_display(self, status_text, color):
+        """Update the status label"""
+        self.status_label.config(text=status_text, fg=color)
+    
+    def update_audio_level_display(self, level):
+        """Update the audio level meter visualization - OPTIMIZED"""
+        # Get canvas dimensions
+        width = self.level_canvas.winfo_width()
+        if width <= 1:
+            width = 600  # Default width
+        height = 40
+        
+        # Only redraw if level changed significantly (reduces flicker and CPU)
+        if not hasattr(self, '_last_drawn_level'):
+            self._last_drawn_level = -1
+        
+        # Threshold for redrawing (1% change)
+        if abs(level - self._last_drawn_level) < 1 and level > 0:
+            return
+        
+        self._last_drawn_level = level
+        
+        # Clear canvas efficiently
+        self.level_canvas.delete("all")
+        
+        # Calculate bar width
+        bar_width = (width - 10) * (level / 100.0)
+        
+        # Choose color based on level (cached)
+        if level < 20:
+            color = "#90EE90"  # Light green
+        elif level < 50:
+            color = "#4CAF50"  # Green
+        elif level < 75:
+            color = "#FFA500"  # Orange
+        else:
+            color = "#F44336"  # Red
+        
+        # Draw background (only when needed)
+        self.level_canvas.create_rectangle(5, 5, width - 5, height - 5, fill="#e0e0e0", outline="")
+        
+        # Draw level bar
+        if bar_width > 5:  # Only draw if visible
+            self.level_canvas.create_rectangle(5, 5, 5 + bar_width, height - 5, fill=color, outline="")
+        
+        # Update text (batched with canvas update)
+        self.level_text.config(text=f"Level: {int(level)}%")
+
+
+def run_gui():
+    """Start the GUI and voice agent in separate threads"""
+    root = tk.Tk()
+    app = VoiceAgentGUI(root)
+    
+    # Initialize AI model in background thread (takes time)
+    def init_ai():
+        initialize_ai_model()
+    ai_init_thread = threading.Thread(target=init_ai, daemon=True)
+    ai_init_thread.start()
+    
+    # Start voice agent in background thread
+    voice_thread = threading.Thread(target=listen_loop, daemon=True)
+    voice_thread.start()
+    
+    # Run GUI main loop
+    root.mainloop()
+
+
+if __name__ == "__main__":
+    run_gui()
